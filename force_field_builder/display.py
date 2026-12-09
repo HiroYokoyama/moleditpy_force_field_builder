@@ -91,6 +91,12 @@ def state_to_result(state):
     return result
 
 
+def _cell_version_ok(record) -> bool:
+    """True for a ``moleditpy_cell`` record of version 1 (no ``version`` means 1)."""
+    version = record.get("version", 1)
+    return type(version) is int and version == 1
+
+
 def molecule_cell(mol):
     """The ``moleditpy_cell`` dict of *mol*, or None."""
     if mol is None:
@@ -98,7 +104,11 @@ def molecule_cell(mol):
     try:
         if mol.HasProp("moleditpy_cell"):
             cell = json.loads(mol.GetProp("moleditpy_cell"))
-            if isinstance(cell, dict) and len(cell.get("lattice", [])) == 3:
+            if (
+                isinstance(cell, dict)
+                and _cell_version_ok(cell)
+                and len(cell.get("lattice", [])) == 3
+            ):
                 return cell
     except (ValueError, TypeError, AttributeError):
         return None
