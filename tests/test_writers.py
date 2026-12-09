@@ -365,3 +365,20 @@ def test_lammps_rejects_mismatched_positions(system):
     _mol, data = system
     with pytest.raises(ValueError):
         writers.lammps_data(data, [[0.0, 0.0, 0.0]])
+
+
+def test_molecule_cell_record_versions():
+    import json
+    from types import SimpleNamespace
+
+    from force_field_builder.display import molecule_cell
+
+    def mol(record):
+        text = json.dumps(record)
+        return SimpleNamespace(HasProp=lambda name: True, GetProp=lambda name: text)
+
+    lattice = [[5, 0, 0], [0, 5, 0], [0, 0, 5]]
+    assert molecule_cell(mol({"lattice": lattice})) is not None
+    assert molecule_cell(mol({"version": 1, "lattice": lattice})) is not None
+    for version in (2, "1", 1.0, True, None):
+        assert molecule_cell(mol({"version": version, "lattice": lattice})) is None
