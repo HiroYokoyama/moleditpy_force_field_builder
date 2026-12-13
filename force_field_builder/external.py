@@ -8,6 +8,7 @@ molecule type) are usable and tested on their own.
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import math
 import os
@@ -80,7 +81,8 @@ def parse_gromacs_itp(text, atomtypes_text=None):
             if section != "atomtypes":
                 continue
             ptype_pos = next(
-                (n for n, p in enumerate(parts) if p in ("A", "S", "V", "D")), None
+                (n for n in range(3, len(parts)) if parts[n] in ("A", "S", "V", "D")),
+                None,
             )
             if ptype_pos is None or ptype_pos < 3 or len(parts) < ptype_pos + 3:
                 warnings.append(f"Unreadable atomtype line: {' '.join(parts)}")
@@ -186,9 +188,17 @@ def run_acpype(mol, atom_type="gaff2", user_charges=None, timeout=1800):
             "-c",
             "user" if user_charges is not None else "bcc",
         ]
-        proc = subprocess.run(
-            cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout, check=False
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise ExternalError(f"acpype could not run: {exc}") from exc
         itps = glob.glob(os.path.join(tmp, "**", "MOL_GMX.itp"), recursive=True)
         if proc.returncode != 0 or not itps:
             raise ExternalError(
@@ -211,6 +221,11 @@ def run_acpype(mol, atom_type="gaff2", user_charges=None, timeout=1800):
 
 def _md(value):
     """A plain float from an OpenMM Quantity in MD units (nm, kJ/mol, rad, e)."""
+    if hasattr(value, "value_in_unit_system"):
+        with contextlib.suppress(Exception):
+            from openmm import unit as _omm_unit
+
+            return float(value.value_in_unit_system(_omm_unit.md_unit_system))
     inner = getattr(value, "_value", value)
     return float(inner)
 
@@ -271,6 +286,17 @@ def mdff_type_from_openmm_system(system, mol, name="MOL"):
                 proper = (
                     (i, j) in bonded and (j, k_atom) in bonded and (k_atom, l) in bonded
                 )
+                # In 3-membered rings an AMBER improper (p1, p2, center, p3) can also
+                # have (p1, p2) bonded; detect the central atom bonded to all 3 others
+                # with a planar phase=180 deg / n=2 improper pattern when k_atom is central.
+                if (
+                    proper
+                    and (i, k_atom) in bonded
+                    and (j, l) not in bonded
+                    and int(per) == 2
+                    and abs(math.degrees(_md(phase)) - 180.0) < 1e-3
+                ):
+                    proper = False
                 mtype["torsions"].append(
                     {
                         "i": i,

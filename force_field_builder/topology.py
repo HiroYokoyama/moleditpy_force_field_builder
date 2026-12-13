@@ -38,7 +38,12 @@ def fragment_blocks(mol):
 def block_signature(mol, start, end):
     """A hashable description of the block's local topology."""
     atoms = tuple(
-        (mol.GetAtomWithIdx(i).GetAtomicNum(), mol.GetAtomWithIdx(i).GetFormalCharge())
+        (
+            mol.GetAtomWithIdx(i).GetAtomicNum(),
+            mol.GetAtomWithIdx(i).GetFormalCharge(),
+            mol.GetAtomWithIdx(i).GetIsotope(),
+            mol.GetAtomWithIdx(i).GetNumRadicalElectrons(),
+        )
         for i in range(start, end)
     )
     bonds = []
@@ -96,20 +101,24 @@ def implicit_hydrogen_count(mol, skip=()):
         if atom.GetIdx() in skip:
             continue
         try:
-            total += atom.GetNumImplicitHs()
+            total += atom.GetNumImplicitHs() + atom.GetNumExplicitHs()
         except Exception:  # noqa: BLE001
             atom.UpdatePropertyCache(strict=False)
-            total += atom.GetNumImplicitHs()
+            total += atom.GetNumImplicitHs() + atom.GetNumExplicitHs()
     return total
 
 
 def classify_block(sig):
     """'water', 'ion' or 'molecule' from a block signature."""
     atoms, bonds = sig
-    if len(atoms) == 3 and len(bonds) == 2 and all(c == 0 for _, c in atoms):
-        elements = sorted(z for z, _ in atoms)
+    if (
+        len(atoms) == 3
+        and len(bonds) == 2
+        and all(a[1] == 0 and (len(a) < 3 or a[2] in (0, 1)) and (len(a) < 4 or a[3] == 0) for a in atoms)
+    ):
+        elements = sorted(a[0] for a in atoms)
         if elements == [1, 1, 8]:
-            o_idx = next(i for i, (z, _) in enumerate(atoms) if z == 8)
+            o_idx = next(i for i, a in enumerate(atoms) if a[0] == 8)
             if all(o_idx in (i, j) and order == 1.0 for i, j, order in bonds):
                 return "water"
     if len(atoms) == 1 and atoms[0][1] != 0:
@@ -155,14 +164,25 @@ def atom_names(mol, start, end):
 
 def graph_permutation(template, block):
     """Map template atom index -> block atom index for the same molecule, or None."""
-    if template.GetNumAtoms() != block.GetNumAtoms():
+    if (
+        template.GetNumAtoms() != block.GetNumAtoms()
+        or template.GetNumBonds() != block.GetNumBonds()
+    ):
         return None
     try:
-        match = block.GetSubstructMatch(template, useChirality=False)
+        match = block.GetSubstructMatch(template, useChirality=True)
     except Exception:  # noqa: BLE001
         return None
     if len(match) != template.GetNumAtoms():
         return None
+    for t_idx, b_idx in enumerate(match):
+        ta = template.GetAtomWithIdx(t_idx)
+        ba = block.GetAtomWithIdx(b_idx)
+        if (
+            ta.GetIsotope() != ba.GetIsotope()
+            or ta.GetNumRadicalElectrons() != ba.GetNumRadicalElectrons()
+        ):
+            return None
     return list(match)
 
 

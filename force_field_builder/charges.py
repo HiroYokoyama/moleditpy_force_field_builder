@@ -13,6 +13,7 @@ shifted so that the total equals the molecule's net formal charge.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -46,6 +47,8 @@ def formal_charge(mol) -> int:
 def normalise(charges, target):
     """Spread the residual evenly so the total equals *target*; returns (charges, residual)."""
     charges = [float(q) for q in charges]
+    if any(not math.isfinite(q) for q in charges):
+        raise ChargeError("Charges contain non-finite values (NaN or Inf)")
     if not charges:
         return charges, 0.0
     residual = target - sum(charges)
@@ -59,16 +62,20 @@ def average_equivalent(mol, values):
     """Average charges over symmetry-equivalent atoms.
 
     Atoms are equivalent when they are equivalent in the bond graph with explicit
-    hydrogens, ignoring bond orders and formal charges, so resonance forms count as
-    one (the three hydrogens of a methyl group, the two oxygens of a carboxylate or
-    of a nitro group). Returns (charges, number of atoms whose charge changed). The
-    total charge is unchanged.
+    hydrogens, ignoring bond orders and formal charges on bonded atoms (so resonance
+    forms such as carboxylates and nitro groups count as one), while preserving
+    stereochemistry and formal charges on monatomic ions. Returns (charges, number of
+    atoms whose charge changed). The total charge is unchanged.
     """
     from rdkit import Chem
 
     work = Chem.RWMol(mol)
+    if work.GetNumConformers():
+        with contextlib.suppress(Exception):
+            Chem.AssignStereochemistryFrom3D(work)
     for atom in work.GetAtoms():
-        atom.SetFormalCharge(0)
+        if atom.GetDegree() > 0:
+            atom.SetFormalCharge(0)
         atom.SetIsAromatic(False)
         atom.SetIsotope(0)
         atom.SetNoImplicit(True)
@@ -78,7 +85,9 @@ def average_equivalent(mol, values):
         bond.SetIsAromatic(False)
     work.UpdatePropertyCache(strict=False)
     Chem.FastFindRings(work)
-    ranks = list(Chem.CanonicalRankAtoms(work, breakTies=False))
+    ranks = list(
+        Chem.CanonicalRankAtoms(work, breakTies=False, includeChirality=True)
+    )
     groups = {}
     for index, rank in enumerate(ranks):
         groups.setdefault(rank, []).append(index)
@@ -137,7 +146,7 @@ def gasteiger(mol):
     work = Chem.Mol(mol)
     rdPartialCharges.ComputeGasteigerCharges(work, throwOnParamFailure=True)
     charges = [float(a.GetDoubleProp("_GasteigerCharge")) for a in work.GetAtoms()]
-    if any(math.isnan(q) for q in charges):
+    if any(not math.isfinite(q) for q in charges):
         raise ChargeError("Gasteiger charges are undefined for this molecule")
     return charges
 
@@ -231,6 +240,9 @@ def am1bcc(mol, timeout=600):
     exe = shutil.which("antechamber")
     if exe is None or shutil.which("sqm") is None:
         raise ChargeError("AmberTools antechamber/sqm are not on PATH")
+    if not mol.GetNumConformers():
+        raise ChargeError("AM1-BCC requires 3D coordinates (no conformer found)")
+    n_unpaired = sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms())
     with tempfile.TemporaryDirectory(prefix="ffb_am1bcc_") as tmp:
         write_mol2(mol, os.path.join(tmp, "in.mol2"))
         cmd = [
@@ -247,6 +259,8 @@ def am1bcc(mol, timeout=600):
             "bcc",
             "-nc",
             str(formal_charge(mol)),
+            "-m",
+            str(n_unpaired + 1),
             "-at",
             "gaff2",
             "-dr",
@@ -290,7 +304,7 @@ def gaussian_net_charge(text):
     found = _GAUSSIAN_CHARGE.findall(text)
     if not found:
         raise ChargeError("The Gaussian output gives no charge and multiplicity")
-    return int(found[0])
+    return int(found[-1])
 
 
 def resp_from_gaussian(path, text=None, timeout=600):
@@ -564,7 +578,7 @@ def charge_sets(path, problems=None):
 
     tables = find_charge_sets(text)
     resp = _resp_set(path, name, text, tables, problems)
-    if tables:
+    if resp or tables:
         return resp + [
             (
                 [q for _, q in rows],
@@ -582,9 +596,12 @@ def charge_sets(path, problems=None):
         if not parts or parts[0].startswith("#"):
             continue
         try:
-            charges.append(float(parts[-1]))
+            q_val = float(parts[-1])
         except ValueError:
             continue
+        if not math.isfinite(q_val):
+            continue
+        charges.append(q_val)
         symbol = next((p for p in parts[:-1] if p.isalpha()), None)
         elements.append(symbol)
     if not charges:

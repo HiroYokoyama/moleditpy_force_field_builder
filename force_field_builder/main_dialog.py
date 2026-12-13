@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 from PySide6.QtCore import Qt
@@ -599,29 +600,71 @@ class ForceFieldBuilderDialog(QDialog):
         except ValueError:
             self.show_selected_type()
             return
+        if not math.isfinite(value):
+            self.show_selected_type()
+            return
+        refresh_selected = False
         if table is self.atoms_table:
             atom = mt["atoms"][row]
             if col == 4:
                 atom["charge"] = value
             elif col in (6, 7):
+                if value < 0.0:
+                    self.show_selected_type()
+                    return
                 key = "sigma" if col == 6 else "epsilon"
                 # An atom type has one LJ pair: change every atom of that type.
                 for other in self.result.mdff["molecule_types"]:
                     for a in other["atoms"]:
                         if a["type"] == atom["type"]:
                             a[key] = value
+                refresh_selected = True
         elif table is self.bonds_table:
-            mt["bonds"][row]["r0" if col == 3 else "k"] = value
+            if col == 3 and value <= 0.0:
+                self.show_selected_type()
+                return
+            bond = mt["bonds"][row]
+            bond["r0" if col == 3 else "k"] = value
+            if col == 3:
+                pair = {bond["i"], bond["j"]}
+                for c in mt.get("constraints") or []:
+                    if {c["i"], c["j"]} == pair:
+                        c["r0"] = value
+                if mt.get("settles"):
+                    mt["settles"]["doh"] = value
+                    angles = mt.get("angles") or []
+                    if angles:
+                        mt["settles"]["dhh"] = (
+                            2.0
+                            * value
+                            * math.sin(math.radians(angles[0]["theta0"]) / 2.0)
+                        )
         elif table is self.angles_table:
+            if col == 4 and not (0.0 < value <= 180.0):
+                self.show_selected_type()
+                return
             mt["angles"][row]["theta0" if col == 4 else "k"] = value
+            if col == 4 and mt.get("settles"):
+                doh = mt["settles"]["doh"]
+                mt["settles"]["dhh"] = (
+                    2.0 * doh * math.sin(math.radians(value) / 2.0)
+                )
         elif table is self.torsions_table:
             key = {5: "periodicity", 6: "phase", 7: "k"}[col]
-            mt["torsions"][row][key] = int(value) if key == "periodicity" else value
+            if key == "periodicity":
+                if int(value) < 1:
+                    self.show_selected_type()
+                    return
+                mt["torsions"][row][key] = int(value)
+            else:
+                mt["torsions"][row][key] = value
         self.result.edited = True
         self.result.atom_types, self.result.atom_charges = display.per_atom_data(
             self.result.mdff
         )
         self._fill_types()
+        if refresh_selected:
+            self.show_selected_type()
         self._fill_warnings()
         if (
             table is self.atoms_table
@@ -926,11 +969,28 @@ class ForceFieldBuilderDialog(QDialog):
             self.status_label.text() + " (restored from the project)"
         )
 
+    def clear_state(self):
+        self.clear_display()
+        self.result = None
+        self.fingerprint = None
+        self.imported_charges = None
+        self.imported_elements = None
+        self.imported_label = ""
+        self.types_list.clear()
+        for table in (
+            self.atoms_table,
+            self.bonds_table,
+            self.angles_table,
+            self.torsions_table,
+        ):
+            table.setRowCount(0)
+        self.warnings_box.clear()
+        self.status_label.setText(
+            "A new document was opened: press Assign Parameters for its molecule."
+        )
+
     def mark_stale(self):
-        if self.result is not None:
-            self.status_label.setText(
-                "A new document was opened: press Assign Parameters for its molecule."
-            )
+        self.clear_state()
 
     def closeEvent(self, event):
         self.clear_display()

@@ -15,6 +15,7 @@ All returned values are in the GROMACS unit system used by the
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -48,7 +49,7 @@ _UNIT_FACTORS = {
 }
 
 _QTY_RE = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*)$")
-_UNIT_RE = re.compile(r"\*\s*([A-Za-z_]+)(?:\s*\*\*\s*(-?\d+))?")
+_UNIT_RE = re.compile(r"\s*([*/])\s*([A-Za-z_]+)(?:\s*\*\*\s*(-?\d+))?")
 
 # 2^(1/6): sigma = 2 * rmin_half / 2^(1/6)
 _TWO_SIXTH = 2.0 ** (1.0 / 6.0)
@@ -58,12 +59,12 @@ class SmirnoffError(ValueError):
     """Raised for a malformed or unsupported SMIRNOFF file."""
 
 
-def parse_quantity(text: str) -> float:
+def parse_quantity(text: str, angle_unit: str = "degree") -> float:
     """Return the value of a SMIRNOFF quantity string in mdff units.
 
     ``"1.5 * angstrom ** 1"`` -> 0.15, ``"0.3 * mole ** -1 * kilocalorie ** 1"``
     -> 1.2552, ``"457.9 * kilocalorie_per_mole ** 1 * angstrom ** -2"`` ->
-    457.9 * 418.4.
+    457.9 * 418.4, ``"400.0 * kilocalorie_per_mole / angstrom ** 2"`` -> 400.0 * 418.4.
     """
     if text is None:
         raise SmirnoffError("missing quantity")
@@ -72,15 +73,26 @@ def parse_quantity(text: str) -> float:
         raise SmirnoffError(f"cannot parse quantity {text!r}")
     value = float(match.group(1))
     rest = match.group(2)
-    consumed = 0
+    pos = 0
     for unit_match in _UNIT_RE.finditer(rest):
-        unit = unit_match.group(1)
-        power = int(unit_match.group(2) or 1)
+        if unit_match.start() != pos:
+            raise SmirnoffError(f"cannot parse units in {text!r}")
+        op = unit_match.group(1)
+        unit = unit_match.group(2)
+        power = int(unit_match.group(3) or 1)
+        if op == "/":
+            power = -power
         if unit not in _UNIT_FACTORS:
             raise SmirnoffError(f"unsupported unit {unit!r} in {text!r}")
-        value *= _UNIT_FACTORS[unit] ** power
-        consumed += 1
-    if rest.strip() and consumed == 0:
+        if unit in ("radian", "radians"):
+            factor = (180.0 / math.pi) if angle_unit == "degree" else 1.0
+        elif unit in ("degree", "degrees"):
+            factor = 1.0 if angle_unit == "degree" else (math.pi / 180.0)
+        else:
+            factor = _UNIT_FACTORS[unit]
+        value *= factor**power
+        pos = unit_match.end()
+    if rest[pos:].strip():
         raise SmirnoffError(f"cannot parse units in {text!r}")
     return value
 
@@ -120,26 +132,29 @@ class Parameter:
         return f"Parameter({self.id!r}, {self.smirks!r})"
 
 
-def _attr_float(elem, name, default=None):
+def _attr_float(elem, name, default=None, angle_unit="degree"):
     if name not in elem.attrib:
         return default
-    return parse_quantity(elem.attrib[name])
+    return parse_quantity(elem.attrib[name], angle_unit=angle_unit)
 
 
-def _torsion_terms(elem, default_idivf):
+def _torsion_terms(elem, default_idivf, auto_idivf=None):
     """Collect periodicityN/phaseN/kN/idivfN into a list of term dicts."""
     terms = []
     n = 1
     while f"periodicity{n}" in elem.attrib:
         periodicity = int(float(elem.attrib[f"periodicity{n}"]))
-        phase = parse_quantity(elem.attrib[f"phase{n}"])
+        phase = parse_quantity(elem.attrib[f"phase{n}"], angle_unit="degree")
         if f"k{n}" not in elem.attrib:
             raise SmirnoffError(
                 f"torsion {elem.attrib.get('id')} uses k{n}_bondorder (fractional bond "
                 "orders), which this builder does not support"
             )
         k = parse_quantity(elem.attrib[f"k{n}"])
-        idivf = float(elem.attrib.get(f"idivf{n}", default_idivf))
+        raw_idivf = elem.attrib.get(f"idivf{n}", default_idivf)
+        if raw_idivf == "auto":
+            raw_idivf = auto_idivf if auto_idivf is not None else default_idivf
+        idivf = float(raw_idivf)
         terms.append({"periodicity": periodicity, "phase": phase, "k": k / idivf})
         n += 1
     return terms
@@ -237,7 +252,10 @@ class SmirnoffForceField:
                 Parameter(
                     elem.attrib["smirks"],
                     elem.attrib.get("id", ""),
-                    {"theta0": _attr_float(elem, "angle"), "k": _attr_float(elem, "k")},
+                    {
+                        "theta0": _attr_float(elem, "angle", angle_unit="degree"),
+                        "k": _attr_float(elem, "k", angle_unit="radian"),
+                    },
                 )
             )
 
@@ -257,7 +275,7 @@ class SmirnoffForceField:
                 Parameter(
                     elem.attrib["smirks"],
                     elem.attrib.get("id", ""),
-                    {"terms": _torsion_terms(elem, default_idivf)},
+                    {"terms": _torsion_terms(elem, default_idivf, auto_idivf)},
                 )
             )
 
@@ -551,7 +569,7 @@ def assign_parameters(
         distance = param.values.get("distance")
         if distance is None:
             distance = bond_lengths.get(key)
-        if distance is not None and key in bond_lengths:
+        if distance is not None:
             result.constraints.append({"i": key[0], "j": key[1], "r0": distance})
 
     # Library charges cover the molecule only if every atom gets one.

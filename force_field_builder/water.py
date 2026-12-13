@@ -66,6 +66,8 @@ def water_molecule_type(model_name: str, name: str = "SOL", o_index: int = 0) ->
     *o_index* is the position of the oxygen among the three atoms (0, 1 or 2);
     the two other positions are the hydrogens, in host order.
     """
+    if o_index not in (0, 1, 2):
+        raise ValueError(f"o_index must be 0, 1, or 2, got {o_index!r}")
     model = WATER_MODELS[model_name]
     order = ["H", "H", "H"]
     order[o_index] = "O"
