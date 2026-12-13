@@ -218,6 +218,8 @@ def match_residue(mol, atoms, resname, ff, outside):
                     mol.GetAtomWithIdx(b).GetAtomicNum() == 16
                     for b in outside.get(sg, ())
                 ):
+                    if mol.GetAtomWithIdx(sg).GetFormalCharge() == -1:
+                        continue
                     raise AmberError(
                         "the cysteine sulfur has neither a hydrogen nor a disulfide bond; "
                         "add the S-S bond or the hydrogen (MD System Builder > Protein does both)"

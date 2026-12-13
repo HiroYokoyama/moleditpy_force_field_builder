@@ -83,13 +83,17 @@ def validate(data):
         if name not in names:
             errors.append(f"system refers to unknown type {name!r}")
             continue
-        if entry.get("atom_offset") != offset:
+        atom_offset = entry.get("atom_offset")
+        if atom_offset != offset:
             errors.append(
-                f"system entry {name}: atom_offset {entry.get('atom_offset')} but {offset} expected"
+                f"system entry {name}: atom_offset {atom_offset} but {offset} expected"
             )
-        offset = entry.get("atom_offset", offset) + names[name] * int(
-            entry.get("count", 0)
-        )
+        count = entry.get("count", 0)
+        if not isinstance(count, int) or count <= 0:
+            errors.append(f"system entry {name}: count must be a positive integer")
+            count = 0
+        base_offset = atom_offset if isinstance(atom_offset, int) else offset
+        offset = base_offset + names[name] * count
     if not data.get("system"):
         errors.append("system is missing or empty")
     return errors

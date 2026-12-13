@@ -47,10 +47,21 @@ def per_atom_data(mdff):
 
 
 def molecule_fingerprint(mol):
-    """Atom count plus element sequence: tells whether a build still fits the molecule."""
+    """Topology fingerprint: atom count, elements, formal charges, and bond orders."""
     if mol is None:
         return None
-    return [mol.GetNumAtoms(), "".join(a.GetSymbol() for a in mol.GetAtoms())]
+    atoms = [
+        (a.GetSymbol(), a.GetFormalCharge(), a.GetIsotope()) for a in mol.GetAtoms()
+    ]
+    bonds = sorted(
+        (
+            min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            round(float(b.GetBondTypeAsDouble()), 2),
+        )
+        for b in mol.GetBonds()
+    )
+    return [mol.GetNumAtoms(), atoms, bonds]
 
 
 def result_to_state(result, fingerprint):

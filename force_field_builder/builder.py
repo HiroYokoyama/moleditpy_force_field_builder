@@ -8,6 +8,8 @@ per-atom display data and warnings.
 
 from __future__ import annotations
 
+import contextlib
+
 from . import amber, external, smirnoff, topology, water
 from . import charges as charge_mod
 
@@ -227,15 +229,16 @@ def _external_type(block_mol, name, atom_names, options, imported, info):
     if ff_key in ("gaff", "gaff2"):
         user = None
         if method != "auto":
-            values, label, _from_ff, warns = _charges_for(
+            values, label, from_ff, warns = _charges_for(
                 block_mol,
                 method,
-                False,
+                method == "am1bcc",
                 imported,
                 options.get("average_equivalent", True),
             )
             user = values
             info.charge_method = label
+            info.charges_from_force_field = from_ff
             info.warnings.extend(warns)
         else:
             info.charge_method = "AM1-BCC (acpype/sqm)"
@@ -250,17 +253,17 @@ def _external_type(block_mol, name, atom_names, options, imported, info):
         info.charge_method = "AM1-BCC (openmmforcefields)"
         info.charges_from_force_field = True
         if method != "auto":
-            values, label, _from_ff, warns = _charges_for(
+            values, label, from_ff, warns = _charges_for(
                 block_mol,
                 method,
-                False,
+                method == "am1bcc",
                 imported,
                 options.get("average_equivalent", True),
             )
             for atom, q in zip(mtype["atoms"], values):
                 atom["charge"] = float(q)
             info.charge_method = label
-            info.charges_from_force_field = False
+            info.charges_from_force_field = from_ff
             info.warnings.extend(warns)
     else:
         raise BuildError(f"Unknown force field {ff_key!r}")
@@ -326,7 +329,9 @@ def imported_matches(mol, charges, elements=None):
     if mol is None or not charges:
         return None, 0
     if len(charges) == mol.GetNumAtoms():
-        return "system", mol.GetNumAtoms()
+        if _imported_fits(mol, charges, elements):
+            return "system", mol.GetNumAtoms()
+        return None, 0
     copies = 0
     for start, end in topology.fragment_blocks(mol):
         if end - start != len(charges):
@@ -405,8 +410,14 @@ def build(
         ):
             merged += 1
         sig = topology.block_signature(host, start, end)
-        if sig in by_signature:
-            name = by_signature[sig]
+        dedup_key = sig
+        if opts["charge_method"] == "imported" and not per_molecule:
+            dedup_key = (
+                sig,
+                tuple(round(float(q), 8) for q in imported_charges[start:end]),
+            )
+        if dedup_key in by_signature:
+            name = by_signature[dedup_key]
             types[name]["_count"] += 1
             block_types.append((name, start, end))
             continue
@@ -414,7 +425,7 @@ def build(
         kind = topology.classify_block(sig)
         block_mol = None
         if kind == "water":
-            o_index = next(i for i, (z, _) in enumerate(sig[0]) if z == 8)
+            o_index = next(i for i, a in enumerate(sig[0]) if a[0] == 8)
             name = _unique_name("SOL", used_names)
             mtype = water.water_molecule_type(opts["water_model"], name, o_index)
             info = TypeInfo(name, kind)
@@ -427,13 +438,28 @@ def build(
                 )
         else:
             block_mol = topology.extract_block(host, start, end)
+            if block_mol.GetNumConformers():
+                with contextlib.suppress(Exception):
+                    Chem.AssignStereochemistryFrom3D(block_mol)
             smiles = (
-                Chem.MolToSmiles(Chem.RemoveHs(block_mol, sanitize=False))
+                Chem.MolToSmiles(
+                    Chem.RemoveHs(block_mol, sanitize=False), isomericSmiles=True
+                )
                 if block_mol.GetNumAtoms()
                 else ""
             )
-            reuse = by_smiles.get(smiles)
+            can_reuse = not (opts["charge_method"] == "imported" and not per_molecule)
+            reuse = by_smiles.get(smiles) if can_reuse else None
             perm = topology.graph_permutation(reuse[1], block_mol) if reuse else None
+            if (
+                reuse
+                and perm is not None
+                and per_molecule
+                and opts["charge_method"] == "imported"
+                and _imported_fits(block_mol, imported_charges, imported_elements)
+            ):
+                # Do not skip applying per-molecule imported charges when this copy matches them.
+                reuse = None
             if reuse and perm is not None:
                 base = types[reuse[0]]
                 name = _unique_name(reuse[0], used_names)
@@ -441,7 +467,7 @@ def build(
                     {k: v for k, v in base.items() if k != "_count"}, perm, name
                 )
                 old = result.type_info(reuse[0])
-                info = TypeInfo(name, kind)
+                info = TypeInfo(name, old.kind)
                 info.smiles = smiles
                 info.charge_method = old.charge_method
                 info.charges_from_force_field = old.charges_from_force_field
@@ -464,6 +490,15 @@ def build(
                 imported_slice = None
                 if opts["charge_method"] == "imported":
                     if not per_molecule:
+                        if imported_elements and not _imported_fits(
+                            block_mol,
+                            imported_charges[start:end],
+                            imported_elements[start:end],
+                        ):
+                            raise BuildError(
+                                f"{name} (atoms {start + 1}-{end}): imported charge elements "
+                                "do not match the molecule"
+                            )
                         imported_slice = imported_charges[start:end]
                     elif _imported_fits(block_mol, imported_charges, imported_elements):
                         imported_slice = list(imported_charges)
@@ -489,7 +524,8 @@ def build(
                     raise BuildError(
                         f"{name} (atoms {start + 1}-{end}): {exc}"
                     ) from exc
-                by_smiles.setdefault(smiles, (name, block_mol))
+                if can_reuse:
+                    by_smiles.setdefault(smiles, (name, block_mol))
 
         if kind != "water" and info.kind != "protein":
             # (ff14SB residue charges are exact; PDB formal charges often are not set.)
@@ -515,7 +551,7 @@ def build(
             atom["type"] = _register_atom_type(atom_type_registry, atom["type"], atom)
         mtype["_count"] = 1
         types[name] = mtype
-        by_signature[sig] = name
+        by_signature[dedup_key] = name
         result.types.append(info)
         block_types.append((name, start, end))
 

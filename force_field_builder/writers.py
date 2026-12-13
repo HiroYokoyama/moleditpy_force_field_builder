@@ -286,13 +286,21 @@ def openmm_xml(data):
     out += [" </AtomTypes>", " <Residues>"]
     for mt in data["molecule_types"]:
         out.append(f"  <Residue name={quoteattr(mt['name'])}>")
+        raw_names = [atom["name"] for atom in mt["atoms"]]
+        counts = {}
+        for nm in raw_names:
+            counts[nm] = counts.get(nm, 0) + 1
+        res_names = [
+            f"{nm}_{n + 1}" if counts[nm] > 1 else nm
+            for n, nm in enumerate(raw_names)
+        ]
         for n, atom in enumerate(mt["atoms"]):
             out.append(
-                f'   <Atom name={quoteattr(atom["name"])} type="{tname[(mt["name"], n)]}" charge="{_f(atom["charge"], 12)}"/>'
+                f'   <Atom name={quoteattr(res_names[n])} type="{tname[(mt["name"], n)]}" charge="{_f(atom["charge"], 12)}"/>'
             )
         for b in mt.get("bonds", []):
             out.append(
-                f"   <Bond atomName1={quoteattr(mt['atoms'][b['i']]['name'])} atomName2={quoteattr(mt['atoms'][b['j']]['name'])}/>"
+                f"   <Bond atomName1={quoteattr(res_names[b['i']])} atomName2={quoteattr(res_names[b['j']])}/>"
             )
         out.append("  </Residue>")
     out += [" </Residues>", " <HarmonicBondForce>"]
@@ -334,14 +342,47 @@ def openmm_xml(data):
         leftovers += [(mt, t) for t in rest]
     out.append(" </PeriodicTorsionForce>")
     if leftovers:
-        out.append(' <PeriodicTorsionForce ordering="charmm">')
+        amber_groups = {}
+        charmm_groups = {}
         for mt, t in leftovers:
-            classes = " ".join(
-                f'class{n}="{tname[(mt["name"], a)]}"'
-                for n, a in enumerate((t["i"], t["j"], t["k_atom"], t["l"]), start=1)
+            adj = {}
+            for b in mt.get("bonds", []):
+                adj.setdefault(b["i"], set()).add(b["j"])
+                adj.setdefault(b["j"], set()).add(b["i"])
+            quad = (t["i"], t["j"], t["k_atom"], t["l"])
+            center = next(
+                (a for a in quad if all(o in adj.get(a, ()) for o in quad if o != a)),
+                None,
             )
-            out.append(f"  <Improper {classes} {_torsion_attrs([t])}/>")
-        out.append(" </PeriodicTorsionForce>")
+            if center == t["k_atom"]:
+                # AMBER convention (p1, p2, center, p3) -> OpenMM ordering="amber" puts center first.
+                ordered = (t["k_atom"], t["i"], t["j"], t["l"])
+                amber_groups.setdefault((mt["name"], ordered), []).append(t)
+            else:
+                if center is not None and center != t["i"]:
+                    others = [a for a in quad if a != center]
+                    ordered = (center, others[0], others[1], others[2])
+                else:
+                    ordered = quad
+                charmm_groups.setdefault((mt["name"], ordered), []).append(t)
+        if amber_groups:
+            out.append(' <PeriodicTorsionForce ordering="amber">')
+            for (mt_name, quad), terms in amber_groups.items():
+                classes = " ".join(
+                    f'class{n}="{tname[(mt_name, a)]}"'
+                    for n, a in enumerate(quad, start=1)
+                )
+                out.append(f"  <Improper {classes} {_torsion_attrs(terms)}/>")
+            out.append(" </PeriodicTorsionForce>")
+        if charmm_groups:
+            out.append(' <PeriodicTorsionForce ordering="charmm">')
+            for (mt_name, quad), terms in charmm_groups.items():
+                classes = " ".join(
+                    f'class{n}="{tname[(mt_name, a)]}"'
+                    for n, a in enumerate(quad, start=1)
+                )
+                out.append(f"  <Improper {classes} {_torsion_attrs(terms)}/>")
+            out.append(" </PeriodicTorsionForce>")
     out.append(
         f' <NonbondedForce coulomb14scale="{_f(data["fudge_qq"], 10)}" lj14scale="{_f(data["fudge_lj"], 10)}">'
     )
@@ -374,10 +415,23 @@ def lammps_box(positions, cell=None, padding=10.0):
     if cell:
         a, b, c = (list(map(float, v)) for v in cell["lattice"])
         origin = [float(x) for x in cell.get("origin", [0.0, 0.0, 0.0])]
+        det = (
+            a[0] * (b[1] * c[2] - b[2] * c[1])
+            - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+        )
+        if abs(det) < 1e-12:
+            raise ValueError("The cell vectors are linearly dependent (zero volume).")
+        if det < 0.0:
+            c = [-x for x in c]
         la = math.sqrt(sum(x * x for x in a))
+        if la < 1e-12:
+            raise ValueError("The cell vectors are linearly dependent (zero volume).")
         ax = [x / la for x in a]
         xy = sum(p * q for p, q in zip(b, ax))
         ly = math.sqrt(max(sum(x * x for x in b) - xy * xy, 0.0))
+        if ly < 1e-12:
+            raise ValueError("The cell vectors are linearly dependent (zero volume).")
         xz = sum(p * q for p, q in zip(c, ax))
         yz = (sum(p * q for p, q in zip(b, c)) - xy * xz) / ly
         lz = math.sqrt(max(sum(x * x for x in c) - xz * xz - yz * yz, 0.0))

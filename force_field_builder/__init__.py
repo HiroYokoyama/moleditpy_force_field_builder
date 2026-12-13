@@ -12,7 +12,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "Force Field Builder"
-PLUGIN_VERSION = "0.2.3"
+PLUGIN_VERSION = "0.2.4"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Builds MD force-field parameters (OpenFF Sage via RDKit, optional GAFF) and charges "
@@ -156,6 +156,8 @@ def initialize(context):
                 dlg.apply_settings(current_settings)
                 if _restored:
                     dlg.restore_project_state(_restored)
+                elif hasattr(dlg, "clear_state"):
+                    dlg.clear_state()
             except Exception as exc:  # noqa: BLE001 - pragma: no cover - host API guard
                 logger.warning("%s: could not apply loaded state: %s", PLUGIN_NAME, exc)
 
@@ -163,9 +165,11 @@ def initialize(context):
         global _dialog_opened
         dlg = context.get_window(WINDOW_ID)
         if dlg is not None and dlg.isVisible():
-            # An open dialog keeps its state; it notices the new molecule itself.
+            # An open dialog clears/marks its state; it notices the new molecule itself.
             dlg.mark_stale()
             return
+        if dlg is not None and hasattr(dlg, "clear_state"):
+            dlg.clear_state()
         current_settings.clear()
         current_settings.update(get_default_settings())
         _restored.clear()
