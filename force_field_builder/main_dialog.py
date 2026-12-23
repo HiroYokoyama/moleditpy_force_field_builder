@@ -104,6 +104,7 @@ class ForceFieldBuilderDialog(QDialog):
         self.fingerprint = None
         self.imported_charges = None
         self.imported_elements = None
+        self._charge_orders = {}
         self.imported_label = ""
         self._filling = False
         self._updating = False
@@ -359,6 +360,7 @@ class ForceFieldBuilderDialog(QDialog):
                 self, "Force Field Builder", "There is no molecule in the editor."
             )
             return None
+        self._use_charges_of_this_order(mol)
         mol = self._offer_reorder(mol)
         options = self.read_settings()
         imported = None
@@ -427,10 +429,42 @@ class ForceFieldBuilderDialog(QDialog):
                 "Force Field Builder: could not reorder the atoms", exc_info=True
             )
             return mol
+        self._reorder_imported_charges(mol, reordered)
         current = self._molecule()
         if current is not None and current.GetNumAtoms() == reordered.GetNumAtoms():
             return current
         return reordered
+
+    def _reorder_imported_charges(self, mol, reordered):
+        """Let whole-system charges imported for *mol* follow its atoms to *reordered*.
+
+        Both orders are kept, because the reorder can be undone in the editor.
+        """
+        values, elements = self.imported_charges, self.imported_elements
+        order = topology.molecule_order(mol)
+        if values is None or order is None or len(values) != len(order):
+            return  # nothing imported, or the charges of one molecule
+        known = self._charge_orders.get(topology.atom_order_key(reordered))
+        if known is not None:
+            # Imported for this order already, before the reorder was undone.
+            self.imported_charges, self.imported_elements = known
+            return
+        self._charge_orders[topology.atom_order_key(mol)] = (values, elements)
+        self.imported_charges = [values[i] for i in order]
+        if elements:
+            self.imported_elements = [elements[i] for i in order]
+        self._charge_orders[topology.atom_order_key(reordered)] = (
+            self.imported_charges,
+            self.imported_elements,
+        )
+
+    def _use_charges_of_this_order(self, mol):
+        """After an undo or redo of the reorder, take the charges in that atom order."""
+        if self._charge_orders:
+            self.imported_charges, self.imported_elements = self._charge_orders.get(
+                topology.atom_order_key(mol),
+                (self.imported_charges, self.imported_elements),
+            )
 
     def _show_result(self):
         result = self.result
@@ -730,6 +764,9 @@ class ForceFieldBuilderDialog(QDialog):
                 return False
         self.imported_charges = values
         self.imported_elements = elements
+        self._charge_orders = {}
+        if mol is not None and len(values) == mol.GetNumAtoms():
+            self._charge_orders[topology.atom_order_key(mol)] = (values, elements)
         self.imported_label = description
         if scope == "molecule":
             where = f"one molecule, applied to {copies} matching cop{'y' if copies == 1 else 'ies'}; other molecules use Auto"
@@ -975,6 +1012,7 @@ class ForceFieldBuilderDialog(QDialog):
         self.fingerprint = None
         self.imported_charges = None
         self.imported_elements = None
+        self._charge_orders = {}
         self.imported_label = ""
         self.types_list.clear()
         for table in (

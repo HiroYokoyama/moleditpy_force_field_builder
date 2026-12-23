@@ -252,6 +252,16 @@ def molecule_order(mol):
     return order
 
 
+def atom_order_key(mol):
+    """Elements and bonds by atom number: tells one atom order of a system from another."""
+    return (
+        tuple(a.GetAtomicNum() for a in mol.GetAtoms()),
+        frozenset(
+            frozenset((b.GetBeginAtomIdx(), b.GetEndAtomIdx())) for b in mol.GetBonds()
+        ),
+    )
+
+
 def reorder_by_molecule(mol):
     """A copy of *mol* with each molecule's atoms contiguous (props and conformers kept)."""
     from rdkit import Chem
