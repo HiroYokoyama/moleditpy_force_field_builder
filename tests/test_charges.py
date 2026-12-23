@@ -357,3 +357,69 @@ def test_failed_resp_fit_keeps_the_other_sets(tmp_path, monkeypatch):
     charges.charge_sets(str(tmp_path / "job.out"), problems)
     assert len(problems) == 1 and "boom" in problems[0]
     assert charges.gaussian_net_charge(" Charge = -1 Multiplicity = 2\n") == -1
+
+
+@pytest.mark.skipif(not HAS_RDKIT, reason="RDKit not installed")
+def test_mol2_charges_are_imported_without_the_bond_lines(tmp_path):
+    mol = mol3d("CCO")
+    values = [0.01 * i for i in range(mol.GetNumAtoms())]
+    path = tmp_path / "x.mol2"
+    charges.write_mol2(mol, str(path), charges=values)
+    got, elements, description = charges.parse_charge_file(str(path))
+    assert got == pytest.approx(values)
+    assert elements in (None, [a.GetSymbol() for a in mol.GetAtoms()])
+    assert "mol2" in description
+
+
+def test_mol2_with_gaff_types_gives_no_elements(tmp_path):
+    path = tmp_path / "x.mol2"
+    path.write_text(
+        "@<TRIPOS>MOLECULE\nM\n@<TRIPOS>ATOM\n"
+        "1 C1 0 0 0 ca 1 M -0.1\n2 H1 0 0 1 ha 1 M 0.1\n"
+        "@<TRIPOS>BOND\n1 1 2 1\n",
+        encoding="utf-8",
+    )
+    assert charges.parse_charge_file(str(path))[:2] == ([-0.1, 0.1], None)
+
+
+# Layout from the Psi4 1.9.1 source; the numbers are made up.
+PSI4_MBIS = """
+  MBIS Charges: (a.u.)
+   Center  Symbol  Z      Pop.       Charge
+      1      O     8    8.870000   -0.870000
+      2      H     1    0.565000    0.435000
+      3      H     1    0.565000    0.435000
+"""
+
+
+def test_psi4_mbis_rows_have_an_atomic_number(tmp_path):
+    ((values, elements, description),) = _sets(tmp_path, PSI4_MBIS)
+    assert values == [-0.87, 0.435, 0.435] and elements == ["O", "H", "H"]
+    assert "MBIS" in description
+
+
+def _npa_table(first, second):
+    return (
+        " Summary of Natural Population Analysis:\n\n"
+        "    Atom  No    Charge         Core      Valence    Rydberg      Total\n"
+        " ---------------------------------------------------------------------\n"
+        f"      O    1   {first:.5f}      1.99991     6.90537    0.00904     8.91432\n"
+        f"      H    2   {second:.5f}      0.00000     0.54064    0.00220     0.54284\n"
+        " =====================================================================\n"
+    )
+
+
+def test_open_shell_npa_uses_the_total_table(tmp_path):
+    # Made-up numbers in the NBO layout: total, then the alpha and beta parts.
+    def job(total):
+        return (
+            " ******************* Gaussian NBO Version 3.1 *******************\n"
+            + _npa_table(total, -total)
+            + " *******         Alpha spin orbitals         *******\n"
+            + _npa_table(-0.7, 0.2)
+            + " *******         Beta  spin orbitals         *******\n"
+            + _npa_table(0.25, 0.25)
+        )
+
+    ((values, _e, _d),) = _sets(tmp_path, job(-0.4) + job(-0.45))
+    assert values == [-0.45, 0.45]  # the last job's total

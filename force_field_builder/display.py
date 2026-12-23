@@ -47,27 +47,60 @@ def per_atom_data(mdff):
 
 
 def molecule_fingerprint(mol):
-    """Topology fingerprint: atom count, elements, formal charges, and bond orders."""
+    """Topology fingerprint: atom count, elements, formal charges, and bond orders.
+
+    Lists only: it is compared with the copy read back from the project's JSON.
+    """
     if mol is None:
         return None
     atoms = [
-        (a.GetSymbol(), a.GetFormalCharge(), a.GetIsotope()) for a in mol.GetAtoms()
+        [a.GetSymbol(), a.GetFormalCharge(), a.GetIsotope()] for a in mol.GetAtoms()
     ]
     bonds = sorted(
-        (
+        [
             min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
             max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
             round(float(b.GetBondTypeAsDouble()), 2),
-        )
+        ]
         for b in mol.GetBonds()
     )
     return [mol.GetNumAtoms(), atoms, bonds]
 
 
-def result_to_state(result, fingerprint):
+def unusable_terms(mdff):
+    """What makes a run meaningless: atoms without size, bonds without force.
+
+    Hydrogens without Lennard-Jones terms are normal (water, hydroxyl groups).
+    """
+    problems = []
+    for mt in mdff["molecule_types"]:
+        atoms = mt["atoms"]
+        bare = [
+            a["name"]
+            for a in atoms
+            if a.get("element") != "H"
+            and not (a["sigma"] > 0 and a["epsilon"] > 0)
+        ]
+        loose = [
+            f"{atoms[b['i']]['name']}-{atoms[b['j']]['name']}"
+            for b in mt.get("bonds", [])
+            if not b["k"]
+        ]
+        for found, text in (
+            (bare, "no Lennard-Jones parameters for the atom(s)"),
+            (loose, "no force constant for the bond(s)"),
+        ):
+            if found:
+                more = " ..." if len(found) > 5 else ""
+                problems.append(f"{mt['name']}: {text} {', '.join(found[:5])}{more}")
+    return problems
+
+
+def result_to_state(result, fingerprint, options=None):
     return {
         "mdff": result.mdff,
         "fingerprint": fingerprint,
+        "options": options,
         "types": [
             {
                 "name": t.name,

@@ -330,3 +330,59 @@ def test_charges_that_fit_nothing_are_rejected():
     assert builder.imported_matches(
         system, [0.0] * ethanol.GetNumAtoms(), wrong_order
     ) == (None, 0)
+
+
+def test_one_molecule_charges_follow_the_graph_in_another_atom_order():
+    # Same element order (C C O H...), but the first carbon is CH3 in one, CH2 in the other.
+    from rdkit import Chem
+
+    first = mol3d("CCO")
+    order = [1, 0, 2, 6, 7, 3, 4, 5, 8]
+    second = Chem.RenumberAtoms(first, order)
+    symbols = [a.GetSymbol() for a in first.GetAtoms()]
+    assert [a.GetSymbol() for a in second.GetAtoms()] == symbols
+    values = [-0.12, 0.10, -0.60, 0.04, 0.04, 0.04, 0.05, 0.05, 0.40]
+    system = combine(first, shifted(second, 8))
+    res = builder.build(
+        system,
+        {"charge_method": "imported"},
+        imported_charges=values,
+        imported_elements=symbols,
+    )
+    assert res.atom_charges[:9] == pytest.approx(values)
+    assert res.atom_charges[9:] == pytest.approx([values[i] for i in order])
+    assert builder.imported_matches(system, values, symbols) == ("molecule", 2)
+
+
+def test_isomer_with_the_same_element_order_gets_charges_with_a_warning():
+    para, meta = mol3d("Cc1ccc(C)cc1"), mol3d("Cc1cccc(C)c1")
+    symbols = [a.GetSymbol() for a in para.GetAtoms()]
+    if [a.GetSymbol() for a in meta.GetAtoms()] != symbols:
+        pytest.skip("element orders differ")
+    values = [0.0] * len(symbols)
+    values[0], values[1] = -0.1, 0.1
+    res = builder.build(
+        combine(para, shifted(meta, 10)),
+        {"charge_method": "imported"},
+        imported_charges=values,
+        imported_elements=symbols,
+    )
+    assert all("Imported" in t.charge_method for t in res.types)
+    assert not any("other bonds" in w for w in res.types[0].warnings)
+    assert any("other bonds" in w for w in res.types[1].warnings)
+
+
+def test_whole_system_charges_keep_one_water_type():
+    system = combine(mol3d("CO"), shifted(water_box(3), 6))
+    values = [0.01 * (i % 5) for i in range(system.GetNumAtoms())]
+    res = builder.build(system, {"charge_method": "imported"}, imported_charges=values)
+    assert [t.name for t in res.types] == ["MOL", "SOL"]
+    assert res.type_info("SOL").count == 3
+
+
+def test_failed_charge_methods_are_explained(monkeypatch):
+    with pytest.raises(builder.BuildError) as err:
+        builder.build(mol3d("[Ag+]"), {"charge_method": "auto"})
+    text = str(err.value)
+    assert "Import charges" in text
+    assert len(text) > len("No charge method worked for this molecule. . Import") + 60

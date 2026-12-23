@@ -162,15 +162,18 @@ def atom_names(mol, start, end):
     return out
 
 
-def graph_permutation(template, block):
-    """Map template atom index -> block atom index for the same molecule, or None."""
+def graph_permutation(template, block, chirality=True):
+    """Map template atom index -> block atom index for the same molecule, or None.
+
+    Without *chirality*, stereoisomers count as the same molecule.
+    """
     if (
         template.GetNumAtoms() != block.GetNumAtoms()
         or template.GetNumBonds() != block.GetNumBonds()
     ):
         return None
     try:
-        match = block.GetSubstructMatch(template, useChirality=True)
+        match = block.GetSubstructMatch(template, useChirality=chirality)
     except Exception:  # noqa: BLE001
         return None
     if len(match) != template.GetNumAtoms():

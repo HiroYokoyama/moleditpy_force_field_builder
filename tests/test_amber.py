@@ -163,3 +163,37 @@ def test_imported_charges_are_not_used_for_proteins():
     info = result.types[0]
     assert info.charge_method == "ff14SB residue charges"
     assert any("Imported charges are not used" in w for w in info.warnings)
+
+
+def _with_residue(smiles, resname):
+    from helpers import mol3d
+    from rdkit import Chem
+
+    mol = mol3d(smiles)
+    for n, atom in enumerate(mol.GetAtoms()):
+        info = Chem.AtomPDBResidueInfo(f"{atom.GetSymbol()}{n}")
+        info.SetResidueName(resname)
+        info.SetResidueNumber(1)
+        atom.SetMonomerInfo(info)
+    return mol
+
+
+def test_free_amino_acid_is_an_ordinary_molecule():
+    glycine = _with_residue("[NH3+]CC(=O)[O-]", "GLY")
+    assert not amber.is_protein(glycine)
+    assert amber.protein_atoms(glycine) == set()
+    res = builder.build(glycine, {"charge_method": "gasteiger"})
+    assert res.types[0].kind != "protein"
+    assert "OpenFF" in res.mdff["molecule_types"][0]["force_field"]
+    peptide = _peptide()
+    assert amber.is_protein(peptide)
+    assert amber.protein_atoms(peptide) == set(range(peptide.GetNumAtoms()))
+
+
+def test_blank_and_empty_insertion_codes_are_one_residue():
+    mol = _peptide()
+    expected = len(amber.residues_of(mol))
+    for atom in mol.GetAtoms():
+        code = "" if atom.GetAtomicNum() == 1 else " "
+        atom.GetPDBResidueInfo().SetInsertionCode(code)
+    assert len(amber.residues_of(mol)) == expected

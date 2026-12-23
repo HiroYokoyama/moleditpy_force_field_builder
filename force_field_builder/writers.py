@@ -7,6 +7,7 @@ import math
 from xml.sax.saxutils import quoteattr
 
 from .mdff import expand_system, pairs_14
+from .topology import remap_molecule_type
 
 KJ_PER_KCAL = 4.184
 
@@ -257,6 +258,109 @@ def _torsion_attrs(terms):
     return " ".join(parts)
 
 
+def _type_terms(mt):
+    """Bonded terms of a molecule type as comparable keys and rounded values."""
+
+    def end(value):
+        return round(value or 0.0, 6)
+
+    bonds = {
+        (min(b["i"], b["j"]), max(b["i"], b["j"])): (end(b["r0"]), end(b["k"]))
+        for b in mt.get("bonds", [])
+    }
+    angles = {
+        (min(a["i"], a["k_atom"]), a["j"], max(a["i"], a["k_atom"])): (
+            end(a["theta0"]),
+            end(a["k"]),
+        )
+        for a in mt.get("angles", [])
+    }
+    torsions = []
+    for t in mt.get("torsions", []):
+        quad = (t["i"], t["j"], t["k_atom"], t["l"])
+        if t.get("improper"):
+            quad = (quad[0], *sorted(quad[1:]))  # any of the trefoil's orders
+        torsions.append(
+            (
+                min(quad, quad[::-1]) if not t.get("improper") else quad,
+                bool(t.get("improper")),
+                t["periodicity"],
+                end(t["phase"]),
+                end(t["k"]),
+            )
+        )
+    return bonds, angles, sorted(torsions)
+
+
+def _atom_values(atom):
+    return tuple(round(atom[k] or 0.0, 6) for k in ("charge", "sigma", "epsilon", "mass"))
+
+
+def _type_graph(mt, kinds, with_values):
+    """An RDKit molecule of a molecule type; *kinds* numbers the distinct atoms."""
+    from rdkit import Chem
+
+    rw = Chem.RWMol()
+    for atom in mt["atoms"]:
+        node = Chem.Atom(0)
+        kind = (atom.get("element"), _atom_values(atom) if with_values else None)
+        node.SetIsotope(kinds.setdefault(kind, len(kinds) + 1))
+        rw.AddAtom(node)
+    for b in mt.get("bonds", []):
+        rw.AddBond(b["i"], b["j"], Chem.BondType.SINGLE)
+    return rw.GetMol()
+
+
+def _openmm_templates(data):
+    """(molecule types that need a template, [(name, name) OpenMM cannot tell apart]).
+
+    OpenMM matches a residue by its elements and bonds only. A type that is another one
+    in a different atom order needs no template; two types with one graph but different
+    parameters are a conflict.
+    """
+    from rdkit import Chem
+
+    params = Chem.SubstructMatchParameters()
+    params.uniquify = False
+    params.maxMatches = 1000
+    kinds = {}
+    groups = {}
+    needed, conflicts = [], []
+    for mt in data["molecule_types"]:
+        plain = _type_graph(mt, kinds, False)
+        exact = _type_graph(mt, kinds, True)
+        shape = (
+            tuple(sorted(a.GetIsotope() for a in plain.GetAtoms())),
+            plain.GetNumBonds(),
+        )
+        known = groups.setdefault(shape, [])
+        if any(
+            _is_reordered(other, mt, exact.GetSubstructMatches(other_exact, params))
+            for other, _plain, other_exact in known
+        ):
+            continue
+        clash = next((o for o, g, _e in known if plain.HasSubstructMatch(g)), None)
+        if clash is not None:
+            conflicts.append((clash["name"], mt["name"]))
+        known.append((mt, plain, exact))
+        needed.append(mt)
+    return needed, conflicts
+
+
+def _is_reordered(first, second, matches):
+    """True when one of the *matches* turns *first* into *second* exactly."""
+    target = _type_terms(second)
+    return any(
+        _type_terms(remap_molecule_type(first, match, second["name"])) == target
+        for match in matches
+    )
+
+
+def openmm_conflicts(data):
+    """Pairs of molecule types whose residues OpenMM cannot tell apart."""
+    return _openmm_templates(data)[1]
+
+
 def openmm_xml(data):
     """An OpenMM ForceField XML with one atom type per atom of each molecule type.
 
@@ -264,7 +368,11 @@ def openmm_xml(data):
     in a ``PeriodicTorsionForce`` with ``ordering="smirnoff"`` (OpenMM adds
     the three permutations itself); other impropers use ``ordering="charmm"``,
     which keeps the listed atom order when no wildcard is involved.
+
+    A molecule present in several atom orders gets one template: OpenMM matches residues
+    by elements and bonds, and refuses two templates that fit.
     """
+    data = dict(data, molecule_types=_openmm_templates(data)[0])
     out = [
         "<ForceField>",
         " <Info>",

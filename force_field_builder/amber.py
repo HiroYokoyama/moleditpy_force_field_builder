@@ -97,12 +97,12 @@ def residues_of(mol):
         key = (
             info.GetChainId(),
             info.GetResidueNumber(),
-            info.GetInsertionCode(),
+            info.GetInsertionCode().strip(),  # " " from a file, "" after AddHs
             info.GetResidueName().strip().upper(),
         )
         if key not in index:
             index[key] = len(groups)
-            label = f"{key[3]}{key[1]}{key[2].strip()}" + (
+            label = f"{key[3]}{key[1]}{key[2]}" + (
                 f":{key[0]}" if key[0].strip() else ""
             )
             groups.append((label, key[3], []))
@@ -111,18 +111,32 @@ def residues_of(mol):
 
 
 def is_protein(mol):
-    """True when every atom belongs to a residue ff14SB has templates for."""
+    """True for two or more residues, all of which ff14SB has templates for.
+
+    A free amino acid has no template (it would need both chain ends): it is an
+    ordinary molecule.
+    """
     groups = residues_of(mol)
-    return bool(groups) and all(resname in FAMILIES for _, resname, _ in groups)
+    return len(groups) > 1 and all(resname in FAMILIES for _, resname, _ in groups)
 
 
 def protein_atoms(mol):
-    """Indices of atoms in residues ff14SB has templates for."""
+    """Indices of atoms in residues ff14SB has templates for, without free amino acids."""
+    from rdkit import Chem
+
     out = set()
-    for atom in mol.GetAtoms():
-        info = atom.GetPDBResidueInfo()
-        if info is not None and info.GetResidueName().strip().upper() in FAMILIES:
-            out.add(atom.GetIdx())
+    for fragment in Chem.GetMolFrags(mol, sanitizeFrags=False):
+        infos = [mol.GetAtomWithIdx(i).GetPDBResidueInfo() for i in fragment]
+        residues = {
+            (i.GetChainId(), i.GetResidueNumber(), i.GetInsertionCode().strip())
+            for i in infos
+            if i is not None
+        }
+        if len(residues) < 2:
+            continue
+        for atom_idx, info in zip(fragment, infos):
+            if info is not None and info.GetResidueName().strip().upper() in FAMILIES:
+                out.add(atom_idx)
     return out
 
 
