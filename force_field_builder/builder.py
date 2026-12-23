@@ -119,7 +119,11 @@ def _charges_for(block_mol, method, ff_scheme_available, imported, average=False
                     "AM1-BCC scheme (install AmberTools or openff-nagl for that)."
                 )
             return values, charge_mod.METHOD_LABELS[key], from_ff, warnings
-        raise BuildError("No charge method worked for this molecule")
+        raise BuildError(
+            "No charge method worked for this molecule. "
+            + "; ".join(warnings)
+            + ". Import charges for it instead (Import Charges...)."
+        )
     values = charge_mod.compute(method, block_mol, imported=imported)
     label = charge_mod.METHOD_LABELS[method]
     from_ff = ff_scheme_available and method in ("nagl", "am1bcc")
@@ -317,12 +321,60 @@ def _imported_fits(block_mol, charges, elements):
     return mine == [str(e).upper() for e in elements]
 
 
+def _positional_note(name):
+    return (
+        "The imported charges were made for one molecule and used here by atom position "
+        f"(same elements in the same order), but {name} has other bonds than the first "
+        "molecule they fit. Check whether they are meant for it."
+    )
+
+
+def _import_reference(host, charges, elements):
+    """The first molecule that one molecule's imported charges fit, or None.
+
+    Its atom order is taken as the order of the charge file.
+    """
+    seen = set()
+    for start, end in topology.fragment_blocks(host):
+        if end - start != len(charges):
+            continue
+        sig = topology.block_signature(host, start, end)
+        if sig in seen or topology.classify_block(sig) == "water":
+            continue
+        seen.add(sig)
+        block = topology.extract_block(host, start, end)
+        if _imported_fits(block, charges, elements):
+            return block
+    return None
+
+
+def _charges_for_copy(reference, block_mol, charges, elements):
+    """(charges in the atom order of *block_mol* or None, True when only by position)."""
+    if reference is not None:
+        n = len(charges)
+        if topology.block_signature(reference, 0, n) == topology.block_signature(
+            block_mol, 0, block_mol.GetNumAtoms()
+        ):
+            return list(charges), False
+        perm = topology.graph_permutation(reference, block_mol)
+        if perm is None:
+            perm = topology.graph_permutation(reference, block_mol, chirality=False)
+        if perm is not None:
+            ordered = [0.0] * n
+            for source, target in enumerate(perm):
+                ordered[target] = charges[source]
+            return ordered, False
+    if _imported_fits(block_mol, charges, elements):
+        return list(charges), True
+    return None, False
+
+
 def imported_matches(mol, charges, elements=None):
     """How imported charges apply to *mol*.
 
     ("system", n_atoms) when there is one charge per atom; ("molecule", n_copies)
-    when they fit single molecules (same atom count and element order, water
-    excluded); (None, 0) otherwise.
+    when they fit single molecules (same atom count and element order, or the same
+    molecule in another atom order; water excluded); (None, 0) otherwise.
     """
     from rdkit import Chem
 
@@ -332,18 +384,19 @@ def imported_matches(mol, charges, elements=None):
         if _imported_fits(mol, charges, elements):
             return "system", mol.GetNumAtoms()
         return None, 0
+    host = Chem.Mol(mol)
+    reference = _import_reference(host, charges, elements)
     copies = 0
-    for start, end in topology.fragment_blocks(mol):
+    fits = {}  # signature -> True when the charges are used for it
+    for start, end in topology.fragment_blocks(host) if reference is not None else ():
         if end - start != len(charges):
             continue
-        if (
-            topology.classify_block(topology.block_signature(mol, start, end))
-            == "water"
-        ):
-            continue
-        block = topology.extract_block(Chem.Mol(mol), start, end)
-        if _imported_fits(block, charges, elements):
-            copies += 1
+        sig = topology.block_signature(host, start, end)
+        if sig not in fits:
+            block = topology.extract_block(host, start, end)
+            values, _ = _charges_for_copy(reference, block, charges, elements)
+            fits[sig] = topology.classify_block(sig) != "water" and values is not None
+        copies += fits[sig]
     return ("molecule", copies) if copies else (None, 0)
 
 
@@ -362,8 +415,10 @@ def build(
     """Parameterise the host molecule. Raises BuildError for unusable input.
 
     Imported charges cover either every atom of the system or one molecule. One
-    molecule's charges go to every molecule with the same atom count and element
-    order; the other molecules use the automatic charge method.
+    molecule's charges go to the first molecule with the same atom count and element
+    order and, atom by atom, to every copy of it in any atom order. Isomers with the
+    same element order get them by position, with a warning; the other molecules use
+    the automatic charge method.
     """
     from rdkit import Chem
 
@@ -398,6 +453,11 @@ def build(
     types = {}  # name -> mdff type
     block_types = []
 
+    reference = (
+        _import_reference(host, imported_charges, imported_elements)
+        if per_molecule
+        else None
+    )
     merged = 0
     for start, end in topology.fragment_blocks(host):
         if (
@@ -411,7 +471,10 @@ def build(
             merged += 1
         sig = topology.block_signature(host, start, end)
         dedup_key = sig
-        if opts["charge_method"] == "imported" and not per_molecule:
+        kind = topology.classify_block(sig)
+        # A water has the charges of its model and one atom its formal charge.
+        own_charges = kind != "water" and len(sig[0]) > 1
+        if opts["charge_method"] == "imported" and not per_molecule and own_charges:
             dedup_key = (
                 sig,
                 tuple(round(float(q), 8) for q in imported_charges[start:end]),
@@ -422,7 +485,6 @@ def build(
             block_types.append((name, start, end))
             continue
 
-        kind = topology.classify_block(sig)
         block_mol = None
         if kind == "water":
             o_index = next(i for i, a in enumerate(sig[0]) if a[0] == 8)
@@ -451,15 +513,6 @@ def build(
             can_reuse = not (opts["charge_method"] == "imported" and not per_molecule)
             reuse = by_smiles.get(smiles) if can_reuse else None
             perm = topology.graph_permutation(reuse[1], block_mol) if reuse else None
-            if (
-                reuse
-                and perm is not None
-                and per_molecule
-                and opts["charge_method"] == "imported"
-                and _imported_fits(block_mol, imported_charges, imported_elements)
-            ):
-                # Do not skip applying per-molecule imported charges when this copy matches them.
-                reuse = None
             if reuse and perm is not None:
                 base = types[reuse[0]]
                 name = _unique_name(reuse[0], used_names)
@@ -500,16 +553,21 @@ def build(
                                 "do not match the molecule"
                             )
                         imported_slice = imported_charges[start:end]
-                    elif _imported_fits(block_mol, imported_charges, imported_elements):
-                        imported_slice = list(imported_charges)
-                        matched += 1
                     else:
-                        block_opts = dict(opts, charge_method="auto")
-                        if kind != "ion":
-                            info.warnings.append(
-                                "The imported charges are for another molecule; "
-                                "this one uses the automatic charge method."
-                            )
+                        imported_slice, by_position = _charges_for_copy(
+                            reference, block_mol, imported_charges, imported_elements
+                        )
+                        if imported_slice is not None:
+                            matched += 1
+                            if by_position:
+                                info.warnings.append(_positional_note(name))
+                        else:
+                            block_opts = dict(opts, charge_method="auto")
+                            if kind != "ion":
+                                info.warnings.append(
+                                    "The imported charges are for another molecule; "
+                                    "this one uses the automatic charge method."
+                                )
                 atom_names = topology.atom_names(host, start, end)
                 try:
                     mtype = _ion_or_molecule_type(
