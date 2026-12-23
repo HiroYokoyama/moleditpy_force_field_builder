@@ -382,3 +382,38 @@ def test_molecule_cell_record_versions():
     assert molecule_cell(mol({"version": 1, "lattice": lattice})) is not None
     for version in (2, "1", 1.0, True, None):
         assert molecule_cell(mol({"version": version, "lattice": lattice})) is None
+
+
+def _residues(data):
+    return ET.fromstring(writers.openmm_xml(data)).findall("./Residues/Residue")
+
+
+def test_openmm_xml_has_one_template_per_molecule():
+    system = combine(mol3d("CCO"), shifted(mol3d("OCC"), 8))
+    data = builder.build(system, {"charge_method": "mmff94"}).mdff
+    assert len(data["molecule_types"]) == 2  # the mdff keeps both atom orders
+    assert len(_residues(data)) == 1
+    assert writers.openmm_conflicts(data) == []
+
+
+def test_openmm_xml_has_one_water_for_both_atom_orders():
+    from rdkit import Chem
+
+    first = water_box(1)
+    second = Chem.RenumberAtoms(shifted(water_box(1), 5), [1, 0, 2])
+    data = builder.build(combine(first, second), {}).mdff
+    assert len(data["molecule_types"]) == 2
+    assert len(_residues(data)) == 1
+    assert writers.openmm_conflicts(data) == []
+
+
+def test_openmm_conflict_of_equal_graphs_with_other_charges():
+    system = combine(mol3d("CO"), shifted(mol3d("CO"), 8), shifted(mol3d("CS"), 16))
+    values = [0.0] * system.GetNumAtoms()
+    values[0], values[1] = 0.2, -0.2
+    data = builder.build(
+        system, {"charge_method": "imported"}, imported_charges=values
+    ).mdff
+    names = [t["name"] for t in data["molecule_types"]]
+    assert writers.openmm_conflicts(data) == [(names[0], names[1])]
+    assert len(_residues(data)) == 3
