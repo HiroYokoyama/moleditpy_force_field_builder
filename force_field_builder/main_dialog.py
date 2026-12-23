@@ -444,6 +444,11 @@ class ForceFieldBuilderDialog(QDialog):
         order = topology.molecule_order(mol)
         if values is None or order is None or len(values) != len(order):
             return  # nothing imported, or the charges of one molecule
+        known = self._charge_orders.get(topology.atom_order_key(reordered))
+        if known is not None:
+            # Imported for this order already, before the reorder was undone.
+            self.imported_charges, self.imported_elements = known
+            return
         self._charge_orders[topology.atom_order_key(mol)] = (values, elements)
         self.imported_charges = [values[i] for i in order]
         if elements:
@@ -760,6 +765,8 @@ class ForceFieldBuilderDialog(QDialog):
         self.imported_charges = values
         self.imported_elements = elements
         self._charge_orders = {}
+        if mol is not None and len(values) == mol.GetNumAtoms():
+            self._charge_orders[topology.atom_order_key(mol)] = (values, elements)
         self.imported_label = description
         if scope == "molecule":
             where = f"one molecule, applied to {copies} matching cop{'y' if copies == 1 else 'ies'}; other molecules use Auto"

@@ -341,6 +341,40 @@ def test_undone_reorder_that_is_declined_keeps_the_charges(
     assert dialog.result.atom_charges == pytest.approx(values)
 
 
+def test_charges_imported_after_the_reorder_survive_its_undo(
+    dialog, monkeypatch, tmp_path
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    yes = QMessageBox.StandardButton.Yes
+    mol, _ = _methanol_methylamine(dialog, monkeypatch, [yes, yes])
+    dialog._set_combo(dialog.charge_combo, "gasteiger")
+    assert dialog.run_build() is not None, dialog.messages
+    assert dialog.state["mol"] is not mol
+    # Each molecule sums to zero in the new order: C O H H H H, then C N H5.
+    values = [
+        -0.15,
+        0.0,
+        0.01,
+        0.02,
+        0.03,
+        0.09,
+        -0.2,
+        0.0,
+        0.02,
+        0.03,
+        0.04,
+        0.05,
+        0.06,
+    ]
+    path = tmp_path / "charges.txt"
+    path.write_text("\n".join(str(q) for q in values), encoding="utf-8")
+    assert dialog.import_charges(str(path))
+    dialog.state["mol"] = mol
+    assert dialog.run_build() is not None, dialog.messages
+    assert dialog.result.atom_charges == pytest.approx(values)
+
+
 def test_one_molecule_charges_survive_the_reorder(dialog, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
