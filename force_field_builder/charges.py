@@ -222,6 +222,24 @@ def write_mol2(mol, path, charges=None, resname="MOL"):
         handle.write("\n".join(lines) + "\n")
 
 
+def read_mol2_elements(path):
+    """Elements from the SYBYL atom types ("C.ar"), or None with other atom types."""
+    from .elements_table import atomic_number
+
+    elements = []
+    in_atoms = False
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if line.startswith("@<TRIPOS>"):
+                in_atoms = line.strip() == "@<TRIPOS>ATOM"
+            elif in_atoms and line.strip():
+                symbol = line.split()[5].split(".")[0]
+                if symbol != symbol.capitalize() or not atomic_number(symbol):
+                    return None  # GAFF ("ca") or another force field's types
+                elements.append(symbol)
+    return elements
+
+
 def read_mol2_charges(path):
     charges = []
     in_atoms = False
@@ -406,6 +424,10 @@ _NUMBERS = r"((?:[-+]?\d+\.\d+(?:[eE][-+]?\d+)?\s*)+)"
 _ROW_INDEX_ELEMENT = re.compile(r"^\s*\d+\s+([A-Za-z]{1,3})\s*:?\s+" + _NUMBERS + "$")
 # "idx Z El covCN q C6AA alpha": the xtb property table.
 _ROW_XTB = re.compile(r"^\s*\d+\s+\d+\s+([A-Za-z]{1,3})\s+" + _NUMBERS + "$")
+# "idx El Z population charge": the MBIS table of Psi4 (Z is missing in some versions).
+_ROW_MBIS = re.compile(
+    r"^\s*\d+\s+([A-Za-z]{1,3})\s+(?:\d+\s+)?" + _NUMBERS + "$"
+)
 # "El idx charge core valence ...": the NBO natural population summary.
 _ROW_NPA = re.compile(r"^\s*([A-Za-z]{1,3})\s+\d+\s+" + _NUMBERS + "$")
 
@@ -441,7 +463,11 @@ CHARGE_SECTIONS = (
         r"^\s*(?:ESP charges\b(?!.*summed).*:|Charges from ESP fit\b.*)\s*$",
     ),
     _section(
-        "Psi4", "MBIS", r"^\s*MBIS Charges(?:: \(a\.u\.\)| \[a\.u\.\]:)", pick=LAST
+        "Psi4",
+        "MBIS",
+        r"^\s*MBIS Charges(?:: \(a\.u\.\)| \[a\.u\.\]:)",
+        row=_ROW_MBIS,
+        pick=LAST,
     ),
     _section(
         "Gaussian",
@@ -521,6 +547,26 @@ def _read_section(lines, start, section):
     return rows
 
 
+_NBO_START = re.compile(
+    r"N A T U R A L\s+A T O M I C\s+O R B I T A L\s+A N D|\*\s*(?:Gaussian )?NBO (?:Version )?\d"
+)
+_SPIN_ORBITALS = re.compile(r"\b(?:Alpha|Beta)\s+spin orbitals\b", re.IGNORECASE)
+
+
+def _spin_part_lines(lines):
+    """Lines in the alpha and beta parts that NBO prints after the total populations."""
+    inside = False
+    found = set()
+    for n, line in enumerate(lines):
+        if _SPIN_ORBITALS.search(line):
+            inside = True
+        elif _NBO_START.search(line):
+            inside = False
+        if inside:
+            found.add(n)
+    return found
+
+
 def find_charge_sets(text):
     """Every charge table in a QM output, best first: [(program, scheme, rows), ...].
 
@@ -530,6 +576,9 @@ def find_charge_sets(text):
     found = []
     for section in CHARGE_SECTIONS:
         starts = [n for n, line in enumerate(lines) if section["header"].match(line)]
+        if section["row"] is _ROW_NPA and starts:
+            spin_part = _spin_part_lines(lines)
+            starts = [n for n in starts if n not in spin_part]
         for start in reversed(starts):
             rows = _read_section(lines, start, section)
             if rows:
@@ -575,6 +624,16 @@ def charge_sets(path, problems=None):
         if not sets:
             raise ChargeError(f"{name} has no charge list")
         return sets
+
+    if "@<TRIPOS>ATOM" in text:
+        try:
+            values = read_mol2_charges(path)
+            elements = read_mol2_elements(path)
+        except (IndexError, ValueError) as exc:
+            raise ChargeError(f"{name} has atoms without a charge") from exc
+        if not values:
+            raise ChargeError(f"No charges found in {name}")
+        return [(values, elements, f"{name}: mol2 charges")]
 
     tables = find_charge_sets(text)
     resp = _resp_set(path, name, text, tables, problems)
