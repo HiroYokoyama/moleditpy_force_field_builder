@@ -109,6 +109,8 @@ class ForceFieldBuilderDialog(QDialog):
         self._filling = False
         self._updating = False
         self._display_applied = False
+        self._built_options = None  # the options behind the shown parameters
+        self._charges_replaced = False  # a charge file was imported after them
 
         layout = QVBoxLayout(self)
 
@@ -133,7 +135,7 @@ class ForceFieldBuilderDialog(QDialog):
         self.import_button = QPushButton("Import Charges...")
         self.import_button.setToolTip(
             "ORCA output (RESP / CHELPG / Hirshfeld / Mulliken), PySCF Calculator properties.json, "
-            "or a text file with one charge per atom (last number on each line)"
+            "a mol2 file, or a text file with one charge per atom (last number on each line)"
         )
         charge_row.addWidget(self.import_button)
         form.addRow("Charges:", charge_row)
@@ -350,6 +352,25 @@ class ForceFieldBuilderDialog(QDialog):
             return
         self.persistent_settings.update(self.read_settings())
         self._notify()
+        if self._is_outdated():
+            self.status_label.setText(
+                "The settings changed after the parameters were assigned: press Assign "
+                "Parameters to use them."
+            )
+
+    def _parameter_options(self):
+        """The settings that change the parameters (not the 3D display or the check)."""
+        options = self.read_settings()
+        del options["display"], options["cross_check"]
+        return options
+
+    def _is_outdated(self):
+        if self.result is None or self._built_options is None:
+            return False
+        options = self._parameter_options()
+        return options != self._built_options or (
+            self._charges_replaced and options["charge_method"] == "imported"
+        )
 
     # -- building ----------------------------------------------------------------
 
@@ -396,6 +417,8 @@ class ForceFieldBuilderDialog(QDialog):
         self.result = result
         self.fingerprint = display.molecule_fingerprint(mol)
         self.persistent_settings.update(options)
+        self._built_options = self._parameter_options()
+        self._charges_replaced = False
         self._show_result()
         self._notify()
         return result
@@ -482,6 +505,9 @@ class ForceFieldBuilderDialog(QDialog):
         )
         if n_warn:
             text += f" {n_warn} notes in Warnings."
+        problems = display.unusable_terms(result.mdff)
+        if problems:
+            text += f" Not usable for MD: {'; '.join(problems)}."
         self.status_label.setText(text)
         self._fill_types()
         for button in (
@@ -716,7 +742,7 @@ class ForceFieldBuilderDialog(QDialog):
                 self,
                 "Import Charges",
                 "",
-                "Charge files (*.out *.log *.json *.chg *.txt *.csv *.dat);;All files (*)",
+                "Charge files (*.out *.log *.json *.chg *.txt *.csv *.dat *.mol2);;All files (*)",
             )
         if not path:
             return False
@@ -764,6 +790,7 @@ class ForceFieldBuilderDialog(QDialog):
                 return False
         self.imported_charges = values
         self.imported_elements = elements
+        self._charges_replaced = True
         self._charge_orders = {}
         if mol is not None and len(values) == mol.GetNumAtoms():
             self._charge_orders[topology.atom_order_key(mol)] = (values, elements)
@@ -777,6 +804,7 @@ class ForceFieldBuilderDialog(QDialog):
             f"total {sum(values):+.4f})"
         )
         self._set_combo(self.charge_combo, "imported")
+        self._settings_changed()
         return True
 
     def _choose_charge_set(self, sets):
@@ -877,6 +905,31 @@ class ForceFieldBuilderDialog(QDialog):
                 "Force Field Builder",
                 "The molecule changed since the parameters were assigned. Save the old parameters anyway?",
             )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        if self._is_outdated():
+            answer = QMessageBox.question(
+                self,
+                "Force Field Builder",
+                "The settings or the imported charges changed after the parameters were "
+                "assigned, so the file would not follow what the window shows. Save the "
+                "old parameters anyway?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        problems = display.unusable_terms(self.result.mdff)
+        if problems:
+            answer = QMessageBox.question(
+                self,
+                "Force Field Builder",
+                "These parameters cannot be used for MD: other atoms fall onto an atom "
+                "without Lennard-Jones terms, and a bond without a force constant "
+                "holds nothing.\n\n"
+                + "\n".join(problems)
+                + "\n\nEnter published values in the tables first. Save anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
             return answer == QMessageBox.StandardButton.Yes
         return True
 
@@ -946,6 +999,17 @@ class ForceFieldBuilderDialog(QDialog):
             )
             return None
         self.status_label.setText(f"Wrote {path}")
+        conflicts = writers.openmm_conflicts(self.result.mdff)
+        if conflicts:
+            first, second = conflicts[0]
+            QMessageBox.warning(
+                self,
+                "Force Field Builder",
+                f"OpenMM cannot use this file: {first} and {second} have the same "
+                "elements and bonds but different parameters, and OpenMM tells residues "
+                f"apart by those only ({len(conflicts)} such type(s)). Use the MDFF, "
+                "GROMACS or LAMMPS files, or give the copies the same charges.",
+            )
         return path
 
     def save_lammps(self, path=None):
@@ -990,7 +1054,9 @@ class ForceFieldBuilderDialog(QDialog):
     def project_state(self):
         if self.result is None:
             return None
-        return display.result_to_state(self.result, self.fingerprint)
+        return display.result_to_state(
+            self.result, self.fingerprint, self._built_options
+        )
 
     def restore_project_state(self, state):
         try:
@@ -1001,6 +1067,9 @@ class ForceFieldBuilderDialog(QDialog):
             )
             return
         self.fingerprint = state.get("fingerprint")
+        options = state.get("options")
+        self._built_options = dict(options) if isinstance(options, dict) else None
+        self._charges_replaced = False
         self._show_result()
         self.status_label.setText(
             self.status_label.text() + " (restored from the project)"
@@ -1013,16 +1082,27 @@ class ForceFieldBuilderDialog(QDialog):
         self.imported_charges = None
         self.imported_elements = None
         self._charge_orders = {}
+        self._built_options = None
+        self._charges_replaced = False
         self.imported_label = ""
-        self.types_list.clear()
+        self.import_label.setText("")
+        for button in (
+            self.save_mdff_button,
+            self.save_gmx_button,
+            self.save_omm_button,
+            self.save_lmp_button,
+        ):
+            button.setEnabled(False)
         for table in (
+            self.types_table,
             self.atoms_table,
             self.bonds_table,
             self.angles_table,
             self.torsions_table,
         ):
             table.setRowCount(0)
-        self.warnings_box.clear()
+        self.warnings_text.clear()
+        self.tabs.setTabText(4, "Warnings")
         self.status_label.setText(
             "A new document was opened: press Assign Parameters for its molecule."
         )

@@ -437,3 +437,128 @@ def test_import_asks_which_charge_set(dialog, tmp_path, monkeypatch):
     assert dialog.imported_label == "job.log: Gaussian Mulliken charges"
     monkeypatch.setattr(main_dialog.QInputDialog, "getItem", lambda *a: ("", False))
     assert not dialog.import_charges(str(tmp_path / "job.log"))  # cancelled
+
+
+def _answers(monkeypatch, answer):
+    from PySide6.QtWidgets import QMessageBox
+
+    asked = []
+
+    def question(*args, **_kw):
+        asked.append(args[2])
+        return getattr(QMessageBox.StandardButton, answer)
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(question))
+    return asked
+
+
+def test_metal_without_parameters_asks_before_saving(dialog, tmp_path, monkeypatch):
+    asked = _answers(monkeypatch, "No")
+    dialog.state["mol"] = combine(mol3d("[Ca+2]"), shifted(water_box(1), 5))
+    assert dialog.run_build() is not None
+    assert "Not usable for MD" in dialog.status_label.text()
+    path = tmp_path / "x.json"
+    assert dialog.save_mdff(str(path)) is None
+    assert not path.exists()
+    assert len(asked) == 1 and "Lennard-Jones" in asked[0]
+    # Values entered by hand lift the question.
+    atom = dialog.result.mdff["molecule_types"][0]["atoms"][0]
+    atom["sigma"], atom["epsilon"] = 0.28, 0.4
+    assert dialog.save_mdff(str(path)) and len(asked) == 1
+
+
+def test_water_hydrogens_do_not_ask(dialog, tmp_path, monkeypatch):
+    asked = _answers(monkeypatch, "No")
+    dialog.run_build()
+    assert dialog.save_mdff(str(tmp_path / "x.json")) and not asked
+
+
+def test_changed_setting_asks_before_saving(dialog, tmp_path, monkeypatch):
+    asked = _answers(monkeypatch, "No")
+    dialog.run_build()
+    dialog._set_combo(dialog.display_combo, "charge_colours")  # display only
+    assert dialog.save_mdff(str(tmp_path / "a.json")) and not asked
+    dialog._set_combo(dialog.water_combo, "SPC/E")
+    assert "press Assign" in dialog.status_label.text()
+    assert dialog.save_mdff(str(tmp_path / "b.json")) is None
+    assert len(asked) == 1 and "settings" in asked[0]
+    dialog.run_build()
+    assert dialog.save_mdff(str(tmp_path / "b.json")) and len(asked) == 1
+
+
+def test_new_document_clears_the_dialog(dialog):
+    dialog.run_build()
+    dialog.mark_stale()
+    assert dialog.result is None and dialog.project_state() is None
+    assert dialog.types_table.rowCount() == dialog.atoms_table.rowCount() == 0
+    assert dialog.warnings_text.toPlainText() == ""
+    for name in ("mdff", "gmx", "omm", "lmp"):
+        assert not getattr(dialog, f"save_{name}_button").isEnabled()
+
+
+def test_restored_parameters_fit_the_unchanged_molecule(dialog, tmp_path, monkeypatch):
+    asked = _answers(monkeypatch, "No")
+    dialog.run_build()
+    state = json.loads(json.dumps(dialog.project_state()))
+    dialog.clear_state()
+    dialog.restore_project_state(state)
+    assert dialog.save_mdff(str(tmp_path / "x.json")) and not asked
+    dialog._set_combo(dialog.display_combo, "charge_colours")
+    dialog.apply_display()
+    assert any(v is not None for v in dialog.ctx.controller.calls[-1].values())
+
+
+@pytest.fixture
+def plugin_with_dialog(qapp, mol):
+    from test_plugin import FakeContext as PluginContext
+
+    import force_field_builder as plugin
+
+    plugin._dialog_opened = False
+    plugin._restored.clear()
+    plugin.current_settings.clear()
+    plugin.current_settings.update(plugin.get_default_settings())
+    ctx = PluginContext()
+    ctx.current_molecule = mol
+    ctx.register_window = ctx.windows.__setitem__
+    ctx.get_3d_controller = FakeController
+    ctx.plotter = FakePlotter()
+    ctx.mark_project_modified = lambda: None
+    plugin.initialize(ctx)
+    yield plugin, ctx
+    for dlg in ctx.windows.values():
+        dlg.close()
+    plugin._context = None
+    plugin._dialog_opened = False
+    plugin._restored.clear()
+
+
+def test_reopening_keeps_edited_parameters(plugin_with_dialog):
+    plugin, ctx = plugin_with_dialog
+    dlg = plugin._open_dialog()
+    dlg.run_build()
+    dlg.atoms_table.item(0, 4).setText("0.25")
+    dlg.close()
+    again = plugin._open_dialog()
+    assert again.isVisible()
+    assert again.result.mdff["molecule_types"][0]["atoms"][0]["charge"] == 0.25
+    assert ctx.save_handlers[0]()["parameters"]["mdff"] == again.result.mdff
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_new_document_forgets_the_loaded_project(plugin_with_dialog, closed):
+    plugin, ctx = plugin_with_dialog
+    dlg = plugin._open_dialog()
+    dlg._set_combo(dlg.water_combo, "SPC/E")
+    dlg.run_build()
+    saved = json.loads(json.dumps(ctx.save_handlers[0]()))
+    ctx.load_handlers[0](saved)
+    assert plugin._restored
+    if closed:
+        dlg.close()
+    ctx.reset_handlers[0]()
+    assert plugin._restored == {}
+    assert plugin._open_dialog().result is None
+    assert "parameters" not in ctx.save_handlers[0]()
+    if closed:
+        assert dlg.water_combo.currentData() == "TIP3P"

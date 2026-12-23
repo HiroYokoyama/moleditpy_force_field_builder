@@ -12,7 +12,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "Force Field Builder"
-PLUGIN_VERSION = "0.2.8"
+PLUGIN_VERSION = "0.2.9"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Builds MD force-field parameters (OpenFF Sage via RDKit, optional GAFF) and charges "
@@ -56,6 +56,17 @@ def get_default_settings():
 current_settings = get_default_settings()
 
 
+def _is_alive(dialog):
+    """False for no dialog, or one whose Qt object is gone."""
+    if dialog is None:
+        return False
+    try:
+        dialog.isVisible()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _open_dialog(mw=None):
     """Open (or raise) the dialog. Not named ``run`` to avoid a duplicate menu entry."""
     global _dialog_opened
@@ -63,7 +74,12 @@ def _open_dialog(mw=None):
     if _context is not None:
         mw = _context.get_main_window()
         existing = _context.get_window(WINDOW_ID)
-        if existing is not None and existing.isVisible():
+        if _is_alive(existing):
+            # A closed dialog is only hidden: it still holds the parameters.
+            _dialog_opened = True
+            if not existing.isVisible():
+                existing.show()
+                existing.apply_display()
             existing.raise_()
             existing.activateWindow()
             return existing
@@ -164,6 +180,7 @@ def initialize(context):
     def handle_reset():
         global _dialog_opened
         dlg = context.get_window(WINDOW_ID)
+        _restored.clear()
         if dlg is not None and dlg.isVisible():
             # An open dialog clears/marks its state; it notices the new molecule itself.
             dlg.mark_stale()
@@ -172,7 +189,8 @@ def initialize(context):
             dlg.clear_state()
         current_settings.clear()
         current_settings.update(get_default_settings())
-        _restored.clear()
+        if dlg is not None and hasattr(dlg, "apply_settings"):
+            dlg.apply_settings(current_settings)
         _dialog_opened = False
 
     context.register_save_handler(save_state)
