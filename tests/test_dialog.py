@@ -257,6 +257,102 @@ def test_interleaved_molecules_are_reordered_on_request(dialog, monkeypatch):
     assert result.type_info("SOL").charge_method == "TIP3P water model"
 
 
+def _methanol_methylamine(dialog, monkeypatch, answers):
+    """CH3OH + CH3NH2, hydrogens last; returns it with one charge per atom."""
+    from PySide6.QtWidgets import QMessageBox
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("CO.CN"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=1) == 0
+    dialog.state["mol"] = mol
+    dialog.set_molecule = lambda new: dialog.state.update(mol=new)
+    monkeypatch.setattr(
+        QMessageBox, "question", staticmethod(lambda *a: answers.pop(0))
+    )
+    dialog.average_check.setChecked(False)
+    # One value per atom, all different, with a total of zero for each molecule.
+    values = [0.0] * mol.GetNumAtoms()
+    for frag in Chem.GetMolFrags(mol):
+        for atom in frag[1:]:
+            values[atom] = 0.01 * (atom + 1)
+        values[frag[0]] = -sum(values[atom] for atom in frag[1:])
+    return mol, values
+
+
+def _charge_at_each_position(dialog):
+    points = dialog.state["mol"].GetConformer().GetPositions()
+    assert len(points) == len(dialog.result.atom_charges)
+    return {
+        tuple(round(float(x), 4) for x in point): round(q, 6)
+        for point, q in zip(points, dialog.result.atom_charges)
+    }
+
+
+@pytest.mark.parametrize("with_elements", [False, True])
+def test_imported_charges_follow_their_atoms_when_reordered(
+    dialog, monkeypatch, tmp_path, with_elements
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    yes = QMessageBox.StandardButton.Yes
+    mol, values = _methanol_methylamine(dialog, monkeypatch, [yes, yes])
+    expected = {
+        tuple(round(float(x), 4) for x in point): round(q, 6)
+        for point, q in zip(mol.GetConformer().GetPositions(), values)
+    }
+    symbols = [a.GetSymbol() for a in mol.GetAtoms()]
+    path = tmp_path / "charges.txt"
+    path.write_text(
+        "\n".join(
+            f"{symbol} {q}" if with_elements else str(q)
+            for symbol, q in zip(symbols, values)
+        ),
+        encoding="utf-8",
+    )
+    assert dialog.import_charges(str(path))
+
+    assert dialog.run_build() is not None, dialog.messages
+    reordered = dialog.state["mol"]
+    assert [a.GetSymbol() for a in reordered.GetAtoms()] != symbols
+    assert _charge_at_each_position(dialog) == expected
+
+    # A second build keeps them, also after the reorder was undone and done again.
+    assert dialog.run_build() is not None, dialog.messages
+    assert _charge_at_each_position(dialog) == expected
+    dialog.state["mol"] = mol
+    assert dialog.run_build() is not None, dialog.messages
+    assert _charge_at_each_position(dialog) == expected
+
+
+def test_undone_reorder_that_is_declined_keeps_the_charges(
+    dialog, monkeypatch, tmp_path
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    buttons = QMessageBox.StandardButton
+    mol, values = _methanol_methylamine(dialog, monkeypatch, [buttons.Yes, buttons.No])
+    path = tmp_path / "charges.txt"
+    path.write_text("\n".join(str(q) for q in values), encoding="utf-8")
+    assert dialog.import_charges(str(path))
+    assert dialog.run_build() is not None
+    dialog.state["mol"] = mol
+    assert dialog.run_build() is not None
+    assert dialog.result.atom_charges == pytest.approx(values)
+
+
+def test_one_molecule_charges_survive_the_reorder(dialog, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    _methanol_methylamine(dialog, monkeypatch, [QMessageBox.StandardButton.Yes])
+    dialog.imported_charges = [0.1, -0.6, 0.03, 0.03, 0.04, 0.4]
+    dialog.imported_elements = list("COHHHH")
+    dialog._set_combo(dialog.charge_combo, "imported")
+    assert dialog.run_build() is not None, dialog.messages
+    charges = [a["charge"] for a in dialog.result.mdff["molecule_types"][0]["atoms"]]
+    assert charges == pytest.approx([0.1, -0.6, 0.03, 0.03, 0.04, 0.4])
+
+
 def test_interleaved_molecules_kept_when_declined(dialog, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
